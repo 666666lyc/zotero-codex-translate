@@ -1,3 +1,14 @@
+# v0.1.2 验证记录
+
+本地平台为 Linux x86_64 / Node.js 24 / Python 3.12。
+
+- **49 项 Python 桥接测试通过**：覆盖非正文英文片段（作者名单、路径、参考文献）放行与英文正文拦截、32 段大批量打包与短 ID 映射、token 预算提前发车、2~3 路独立客户端错峰并发与硬上限锁死、限流/认证失效全局急停、超时二分拆半回退、失活客户端自动重建、`item/completed` 后缺失 `turn/completed` 兜底采纳（含 `turn_deadline` 早于 `final_grace` 边界）、无输出静默超时、原生版式不变式与资源/任务回归。
+- **44 项 JavaScript 测试与 TypeScript 类型检查通过**：`npm run build`、`npm test`（含 XPI 打包结构与 `zotero_codex_bridge-0.1.2-py3-none-any.whl` 一致性校验）全部通过。
+- **源码白名单与凭据扫描通过**：`scripts/package_release.py --public` 校验干净工作区、标签匹配与全部追踪文件一致。
+- 本次改动仅涉及 Python 桥接层与版本文档；未追加 Windows 实机验收与真实云端跨设备同步验收。下方是历史验证记录。
+
+---
+
 # v0.1.1 验证记录
 
 本地平台为 Linux x86_64 / Zotero 10.0.6 / Node.js 24 / Python 3.12。

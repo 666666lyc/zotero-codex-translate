@@ -1,3 +1,21 @@
+# v0.1.2 开发预览
+
+- **修复论文作者名单/参考文献误判为“未翻译”导致整篇中断**：`validate_translation` 剔除占位符、URL、路径及代码标识符后再判定英文正文，放行学术论文作者名单、专有名词列表与英文参考文献条目；真正的英文正文漏翻仍严格拦截重试。
+- **大幅提升批量打包效率（一次多发）**：单批上限由 8 段 / 4000 token 提升至 **32 段 / 6000 估算 token**，并改用短序号 ID（`"1"`..`"N"`）替代 64 位 SHA-256 发送给模型（保持 `PROMPT_VERSION = "academic-zh-v1"` 与 SQLite 缓存键完全兼容）；大批量遇可重试超时/错误时先**二分拆半**回退，减少无效单段重试。
+- **温和低并发错峰与风控急停**：支持 **1~3 路低并发**（默认 `2`，代码硬上限 `3`，支持环境变量 `ZOTERO_CODEX_CONCURRENCY`、`ZOTERO_CODEX_BATCH_ITEMS`、`ZOTERO_CODEX_BATCH_TOKENS`、`ZOTERO_CODEX_REQUEST_INTERVAL` 调节），每路独立按需懒启动 `CodexClient`、相邻发车默认错峰 **1.5 秒**，任一路遇 `RATE_LIMIT` / `AUTH_REQUIRED` 立即全局急停。
+- **解除本地缓存与队列喂料瓶颈**：通过 BabelDOC 公开 API `set_translate_rate_limiter(200)` 解除默认 5 QPS（200ms/段）对本地缓存命中和本地队列投喂的阻塞，并按并发与批次规模动态扩容 `pool_max_workers`（不替换任何上游内部方法）。
+- **修复上游 `item/completed` 后静默挂起卡死 10 分钟问题**：收紧单批总超时至 `240s`、无事件静默超时至 `90s`；当 `item/completed` 已收到完整有效译文 JSON 但缺失 `turn/completed` 时，宽限 `8s` 后自动采纳结果并回收挂起的客户端连接。
+
+## 安装与验证边界
+
+构建产物为 `zotero-codex-translate-0.1.2.xpi`。Windows 使用原有自动环境；Linux 见 [安装说明](LINUX.md)。升级安装不影响已有 SQLite 译文缓存与任务记录。
+
+本版在 Linux x86_64 / Node.js 24 / Python 3.12 上完成 44 项 JavaScript 与 49 项 Python 桥接单元测试及 XPI 打包校验；未追加 Windows 实机验收与真实云端跨设备同步验收。
+
+同版本源码对应标签 `v0.1.2`。旧版 0.1.1 / 0.1.0 记录保留在下方。
+
+---
+
 # v0.1.1 开发预览
 
 - 新增 Linux x64 的 Python 3.12 专用运行环境安装，锁定 84 个官方 PyPI wheel 与摘要；Windows 自动安装流程保留。
