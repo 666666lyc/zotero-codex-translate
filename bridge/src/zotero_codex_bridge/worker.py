@@ -1,5 +1,7 @@
 import contextlib
 import json
+import math
+import os
 import sys
 import threading
 import time
@@ -9,7 +11,20 @@ from .codex import CodexClient
 from .errors import BridgeError
 from .pdf_engine import run_translation
 from .storage import Store
-from .translation import TranslationService
+from .translation import DEFAULT_MAX_BATCH_ITEMS, DEFAULT_MAX_BATCH_TOKENS, MAX_ALLOWED_CONCURRENCY, TranslationService
+
+
+def _env_number(name, default, minimum, maximum):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = type(default)(raw)
+    except ValueError:
+        return default
+    if isinstance(value, float) and not math.isfinite(value):
+        return default
+    return max(minimum, min(maximum, value))
 
 
 def run(spec_path):
@@ -37,7 +52,8 @@ def run(spec_path):
                 timings[phase] = timings.get(phase, 0) + time.monotonic() - phase_started
                 # Copy counters without acquiring the service queue lock: its
                 # callbacks enter this progress lock in the opposite direction.
-                return {**service.stats, "waitingSeconds": round(time.monotonic() - service.waiting_since, 1) if service.waiting_since else 0,
+                waiting_since = service.waiting_since
+                return {**service.stats, "waitingSeconds": round(time.monotonic() - waiting_since, 1) if waiting_since is not None else 0,
                         "elapsedSeconds": round(time.monotonic() - started, 3), "stageSeconds": {k: round(v, 3) for k, v in timings.items()}}
         def progress(event):
             nonlocal last, phase, phase_started
@@ -50,7 +66,14 @@ def run(spec_path):
                     phase, phase_started = current, time.monotonic()
                 last = dict(event)
                 emit({"event": "progress", **event, "metrics": metrics(), "lastActivityAt": time.time()})
-        service = TranslationService(store, lambda: CodexClient(spec.get("codexPath", ""), directory / "sandbox", cancel=stopped), spec["fingerprint"], spec["model"], notify=progress, cache_only=spec.get("cacheOnly", False))
+        service = TranslationService(
+            store, lambda: CodexClient(spec.get("codexPath", ""), directory / "sandbox", cancel=stopped),
+            spec["fingerprint"], spec["model"], cancel=stopped, notify=progress, cache_only=spec.get("cacheOnly", False),
+            max_concurrency=_env_number("ZOTERO_CODEX_CONCURRENCY", 2, 1, MAX_ALLOWED_CONCURRENCY),
+            max_batch_items=_env_number("ZOTERO_CODEX_BATCH_ITEMS", DEFAULT_MAX_BATCH_ITEMS, 1, 64),
+            max_batch_tokens=_env_number("ZOTERO_CODEX_BATCH_TOKENS", DEFAULT_MAX_BATCH_TOKENS, 500, 16000),
+            min_request_interval=_env_number("ZOTERO_CODEX_REQUEST_INTERVAL", 1.5, 0.0, 30.0),
+        )
         def heartbeat():
             while not stopped.wait(2):
                 with lock:

@@ -11,6 +11,10 @@ from pathlib import Path
 from . import VERSION
 from .errors import BridgeError, Cancelled
 
+TURN_TIMEOUT = 240.0
+IDLE_TIMEOUT = 90.0
+FINAL_GRACE_SECONDS = 8.0
+
 INSTRUCTIONS = """You are an academic English-to-Simplified-Chinese translation engine.
 Translate the supplied text completely and faithfully. Never summarize or add commentary.
 Preserve citations, numbers, code, all formula placeholders and style tags exactly.
@@ -51,8 +55,14 @@ def child_env():
 
 
 class CodexClient:
-    def __init__(self, executable: str, cwd: Path, cancel: threading.Event | None = None):
+    def __init__(
+        self, executable: str, cwd: Path, cancel: threading.Event | None = None, *,
+        turn_timeout=TURN_TIMEOUT, idle_timeout=IDLE_TIMEOUT, final_grace=FINAL_GRACE_SECONDS,
+    ):
         self.cancel = cancel or threading.Event()
+        self.turn_timeout = turn_timeout
+        self.idle_timeout = idle_timeout
+        self.final_grace = final_grace
         self.cwd = cwd.resolve()
         self.cwd.mkdir(parents=True, exist_ok=True)
         self.inbox = queue.Queue()
@@ -100,15 +110,22 @@ class CodexClient:
             raise BridgeError("CODEX_EXITED", "Codex 进程连接已关闭。", True) from e
 
     def receive(self, deadline):
+        message = self._receive_until(deadline)
+        if message is None:
+            self.close()
+            raise BridgeError("CODEX_TIMEOUT", "Codex 请求超时，可以续跑。", True)
+        return message
+
+    def _receive_until(self, deadline):
         while True:
             if self.cancel.is_set():
                 self.close()
                 raise Cancelled()
-            if time.monotonic() >= deadline:
-                self.close()
-                raise BridgeError("CODEX_TIMEOUT", "Codex 请求超时，可以续跑。", True)
+            delay = deadline - time.monotonic()
+            if delay <= 0:
+                return None
             try:
-                message = self.inbox.get(timeout=0.1)
+                message = self.inbox.get(timeout=min(delay, 0.1))
             except queue.Empty:
                 continue
             if message.get("_eof"):
@@ -120,6 +137,9 @@ class CodexClient:
             return message
 
     def rpc(self, method, params, timeout=60):
+        if self.cancel.is_set():
+            self.close()
+            raise Cancelled()
         self.serial += 1
         request_id = self.serial
         self.send({"id": request_id, "method": method, "params": params})
@@ -170,7 +190,11 @@ class CodexClient:
         schema = {"type": "object", "properties": {"items": {"type": "array", "items": {
             "type": "object", "properties": {"id": {"type": "string"}, "text": {"type": "string"}},
             "required": ["id", "text"], "additionalProperties": False}}}, "required": ["items"], "additionalProperties": False}
-        text = "Translate each item independently. Return exactly one item per supplied id; preserve each item's placeholders independently.\n" + json.dumps({"items": rows}, ensure_ascii=False)
+        text = (
+            "Translate each item independently and preserve its placeholders. "
+            "Return every supplied id exactly once, using the same id string.\n"
+            + json.dumps({"items": rows}, ensure_ascii=False)
+        )
         value = self._translate_payload(text, model, schema)
         if not isinstance(value.get("items"), list):
             raise BridgeError("INVALID_OUTPUT", "Codex 未返回完整的批量译文。", True)
@@ -209,22 +233,46 @@ class CodexClient:
         })
         thread_id = result["thread"]["id"]
         try:
+            last_activity = time.monotonic()
+            turn_deadline = last_activity + self.turn_timeout
             response = self.rpc("turn/start", {"threadId": thread_id, "input": [{"type": "text", "text": text}],
-                                    **({"effort": effort} if effort else {}), "outputSchema": schema}, timeout=90)
+                                    **({"effort": effort} if effort else {}), "outputSchema": schema},
+                                timeout=min(90, self.turn_timeout, self.idle_timeout))
             turn_id = response.get("turn", {}).get("id")
+            last_activity = time.monotonic()
             final = ""
-            deadline = time.monotonic() + 600
+            final_value = None
+            final_ready_at = None
             while True:
-                event = self.events.pop(0) if self.events else self.receive(deadline)
+                grace_deadline = final_ready_at + self.final_grace if final_ready_at is not None else turn_deadline
+                deadline = min(turn_deadline, last_activity + self.idle_timeout, grace_deadline)
+                event = self.events.pop(0) if self.events else self._receive_until(deadline)
+                if event is None:
+                    recovered = final_value is not None
+                    self.close()
+                    if recovered:
+                        return final_value
+                    raise BridgeError("CODEX_TIMEOUT", "Codex 请求超时或上游静默中断，可以续跑。", True)
                 params = event.get("params", {})
                 if params.get("threadId") not in (None, thread_id):
                     continue
                 if params.get("turnId") not in (None, turn_id):
                     continue
+                last_activity = time.monotonic()
                 if event.get("method") == "item/completed":
                     item = params.get("item", {})
                     if item.get("type") == "agentMessage" and item.get("phase") != "commentary":
                         final = item.get("text", "")
+                        try:
+                            value = json.loads(final)
+                        except (ValueError, TypeError):
+                            continue
+                        if isinstance(value, dict) and (
+                            ("items" in schema["required"] and isinstance(value.get("items"), list))
+                            or ("text" in schema["required"] and isinstance(value.get("text"), str) and value["text"].strip())
+                        ):
+                            final_value = value
+                            final_ready_at = time.monotonic()
                 if event.get("method") == "turn/completed":
                     turn = params.get("turn", {})
                     if turn.get("status") != "completed":

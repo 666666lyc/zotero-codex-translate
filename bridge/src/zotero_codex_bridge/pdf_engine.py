@@ -120,14 +120,18 @@ def create_translator(service):
     return CodexTranslator()
 
 
-def translation_config(source, output, work_dir, translator):
+def translation_config(source, output, work_dir, translator, pool_max_workers=80):
     from babeldoc.docvision.doclayout import OnnxModel
     from babeldoc.format.pdf.translation_config import TranslationConfig, WatermarkOutputMode
+    from babeldoc.translator.translator import set_translate_rate_limiter
+
+    # This limits local paragraph submission. TranslationService paces Codex calls.
+    set_translate_rate_limiter(200)
     return TranslationConfig(
         translator=translator, input_file=Path(source), lang_in="en", lang_out="zh",
         doc_layout_model=OnnxModel.from_pretrained(), output_dir=Path(output).parent,
         working_dir=Path(work_dir), no_dual=True, no_mono=False, qps=1,
-        pool_max_workers=8, use_rich_pbar=False, auto_extract_glossary=False,
+        pool_max_workers=pool_max_workers, use_rich_pbar=False, auto_extract_glossary=False,
         watermark_output_mode=WatermarkOutputMode.NoWatermark, report_interval=0.5,
         skip_scanned_detection=False, auto_enable_ocr_workaround=False, min_text_length=1,
     )
@@ -165,7 +169,8 @@ def run_translation(source, output, work_dir, service, notify, offline_assets=""
         from babeldoc.assets.assets import restore_offline_assets_package
         restore_offline_assets_package(Path(offline_assets))
     prepare_assets()
-    config = translation_config(source, output, work_dir, create_translator(service))
+    pool_max_workers = min(128, max(48, getattr(service, "max_concurrency", 1) * getattr(service, "max_batch_items", 32) + 16))
+    config = translation_config(source, output, work_dir, create_translator(service), pool_max_workers=pool_max_workers)
     generated = asyncio.run(translate_events(config, service, notify))
     notify({"stage": "validating", "completed": 0, "total": 1})
     report = validate_pdf(source, generated)

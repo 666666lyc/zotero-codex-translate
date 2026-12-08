@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -31,6 +32,22 @@ class CoreTests(unittest.TestCase):
         for value in ["结果显著。", "结果 {v2} <style id='2'>显著</style>。", "", source + " This content remains in English."]:
             with self.assertRaises(BridgeError):
                 validate_translation(source, value)
+
+    def test_non_prose_english_segments_are_allowed(self):
+        cases = [
+            "Qiayuan Liao Yiyang Shao{v1}Junfeng Long{v2}Kevin Zakka Roberto Horowitz PieterAbbeel{v3}Koushil Sreenath{v4}",
+            "Qiayuan Liao{v1}, Takara E. Truong{v2}, Xiaoyu Huang{v3},",
+            "Yuman Gao{v1}Guy Tevet{v2}Koushil Sreenath{v3}, C. Karen Liu{v4}",
+            "95,96,97 /controller{v1}manager/introspection{v2}data/values.values{v3}",
+            "27. H. Wang, et al., Beamdojo: Learning agile humanoid locomotion on sparse footholds. arXiv preprint arXiv:2502.10363 (2025).",
+            "{v1}Z. Luo, J. Cao, A. Winkler, K. Kitani, and W. Xu. Perpetual humanoid control for real-time simulated avatars.",
+        ]
+        for text in cases:
+            self.assertEqual(validate_translation(text, text), text)
+        prose = "Tracking large human-motion datasets has become the dominant route to general humanoid control."
+        with self.assertRaises(BridgeError) as error:
+            validate_translation(prose, prose)
+        self.assertEqual(error.exception.code, "UNTRANSLATED")
 
     def test_cache_isolates_document_model_and_prompt(self):
         class FakeClient:
@@ -152,6 +169,7 @@ class CoreTests(unittest.TestCase):
 
 FAKE_CODEX = r'''
 import json, sys
+mode = sys.argv[1]
 def emit(value):
     print(json.dumps(value, ensure_ascii=True), flush=True)
 for line in sys.stdin:
@@ -165,26 +183,70 @@ for line in sys.stdin:
     if method == "thread/start": result = {"thread":{"id":"thread1"}}
     if method == "turn/start":
         # Notifications intentionally precede the RPC reply to exercise buffering.
-        emit({"method":"item/completed","params":{"threadId":"thread1","item":{"type":"agentMessage","phase":"final_answer","text":json.dumps({"text":"这是中文译文 {v1}。"},ensure_ascii=False)}}})
-        emit({"method":"turn/completed","params":{"threadId":"thread1","turn":{"status":"completed"}}})
+        if mode != "silent":
+            payload = {"text":"这是中文译文 {v1}。"}
+            if "items" in request["params"]["outputSchema"]["required"]:
+                payload = {"items":[{"id":"1","text":payload["text"]}]}
+            emit({"method":"item/completed","params":{"threadId":"thread1","item":{"type":"agentMessage","phase":"final_answer","text":json.dumps(payload,ensure_ascii=False)}}})
+        if mode == "complete":
+            emit({"method":"turn/completed","params":{"threadId":"thread1","turn":{"status":"completed"}}})
         result = {"turn":{"id":"turn1","status":"inProgress"}}
     emit({"id":rid,"result":result})
 '''
 
 
 class CodexTransportTests(unittest.TestCase):
+    def make_client(self, mode, **kwargs):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = pathlib.Path(temp.name)
+        script = root / "fake_codex.py"
+        script.write_text(FAKE_CODEX, encoding="utf-8")
+        real_popen = subprocess.Popen
+
+        def fake_popen(command, **options):
+            return real_popen([sys.executable, str(script), mode], **options)
+
+        with patch("zotero_codex_bridge.codex.subprocess.Popen", fake_popen):
+            return CodexClient(sys.executable, root / "sandbox", **kwargs)
+
     def test_transport_model_catalog_and_early_notifications(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = pathlib.Path(temp)
-            script = root / "fake_codex.py"
-            script.write_text(FAKE_CODEX, encoding="utf-8")
-            real_popen = subprocess.Popen
-            def fake_popen(command, **kwargs):
-                return real_popen([sys.executable, str(script)], **kwargs)
-            with patch("zotero_codex_bridge.codex.subprocess.Popen", fake_popen):
-                with CodexClient(sys.executable, root / "sandbox") as client:
-                    self.assertTrue(client.inspect()["models"][0]["isDefault"])
+        with self.make_client("complete") as client:
+            self.assertTrue(client.inspect()["models"][0]["isDefault"])
+            self.assertEqual(client.translate("A formula {v1}.", "test"), "这是中文译文 {v1}。")
+            self.assertFalse(client.dead)
+
+    def test_missing_turn_completion_recovers_valid_final_message_and_closes_client(self):
+        grace = 0.05
+        for batch in (False, True):
+            with self.subTest(batch=batch), self.make_client("missing_turn", final_grace=grace, idle_timeout=2) as client:
+                start = time.monotonic()
+                if batch:
+                    result = client.translate_batch([{"id": "1", "text": "A formula {v1}."}], "test")
+                    self.assertEqual(result, [{"id": "1", "text": "这是中文译文 {v1}。"}])
+                else:
                     self.assertEqual(client.translate("A formula {v1}.", "test"), "这是中文译文 {v1}。")
+                self.assertGreaterEqual(time.monotonic() - start, grace)
+                self.assertTrue(client.dead)
+                self.assertIsNotNone(client.process.poll())
+
+    def test_turn_deadline_before_grace_still_recovers_valid_final_message(self):
+        with self.make_client("missing_turn", turn_timeout=0.05, final_grace=2.0, idle_timeout=2.0) as client:
+            self.assertEqual(client.translate("A formula {v1}.", "test"), "这是中文译文 {v1}。")
+            self.assertTrue(client.dead)
+
+    def test_silent_turn_times_out_after_idle_timeout(self):
+        idle = 0.05
+        with self.make_client("silent", idle_timeout=idle, turn_timeout=2) as client:
+            start = time.monotonic()
+            with self.assertRaises(BridgeError) as error:
+                client.translate("A formula {v1}.", "test")
+            elapsed = time.monotonic() - start
+            self.assertGreaterEqual(elapsed, idle)
+            self.assertLess(elapsed, 2)
+            self.assertEqual(error.exception.code, "CODEX_TIMEOUT")
+            self.assertTrue(error.exception.retryable)
+            self.assertTrue(client.dead)
 
     def test_error_classification(self):
         self.assertEqual(CodexClient.classify("HTTP 401 unauthorized").code, "AUTH_REQUIRED")
